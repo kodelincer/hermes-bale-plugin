@@ -23,9 +23,37 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# Bale renders Telegram-legacy Markdown (*bold*, _italic_, `code`) but does NOT
+# understand MarkdownV2 backslash escapes — it shows them literally ("K3\.2").
+# Split on fenced blocks and inline code first so code content is left untouched.
+_CODE_SPLIT_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+_MDV2_ESCAPE_RE = re.compile(r"\\([_*\[\]()~`>#+\-=|{}.!\\])")
+
+
+_QUOTE_LINE_RE = re.compile(r"(?m)^(\s*)>(?=\s|$)\s?")
+
+
+def _unescape_mdv2_outside_code(text: str) -> str:
+    """Convert MarkdownV2 back to Bale-readable legacy markdown.
+
+    Outside code: drop the backslash escapes, and turn ``> `` blockquotes (which
+    Bale does not render) into a ▎ marker line. Inside code: undo MarkdownV2's
+    ``\\\\`` / ``\\``` escaping so code shows exactly what the model wrote.
+    """
+    parts = _CODE_SPLIT_RE.split(text)
+    for i, part in enumerate(parts):
+        if i % 2 == 0:  # outside code
+            part = _MDV2_ESCAPE_RE.sub(r"\1", part)
+            part = _QUOTE_LINE_RE.sub(r"\1▎ ", part)
+        else:  # code span / fence: literal text, only undo mdv2's own doubling
+            part = part.replace("\\\\", "\\").replace("\\`", "`")
+        parts[i] = part
+    return "".join(parts)
 
 # Re-use the real Telegram adapter implementation.
 from plugins.platforms.telegram.adapter import (  # noqa: E402
@@ -99,6 +127,16 @@ class BaleAdapter(TelegramAdapter):
     def _authorized_user_ids(self):  # type: ignore[override]
         raw = _bale_allowed_users()
         return {u.strip() for u in raw.split(",") if u.strip()}
+
+    def format_message(self, content: str) -> str:
+        """Bale markdown = Telegram-legacy Markdown, no backslash escapes.
+
+        The inherited Telegram path returns MarkdownV2 (every ``.``, ``-``, ``#``,
+        ``|`` … backslash-escaped). Bale shows those backslashes literally
+        (``Kimi K3\\.2 Flash``), so strip escapes outside code spans and keep the
+        markers (``*bold*``, ``_italic_``, `code`, fences) that Bale renders.
+        """
+        return _unescape_mdv2_outside_code(super().format_message(content))
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         # Parent builds the PTB Application (and the polling loop) here.
